@@ -171,7 +171,12 @@ export default function WmsPage() {
   return (
     <main className="mx-auto min-h-screen w-full max-w-7xl space-y-5 p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-bold tracking-tight">WMS Inventory</h1>
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">WMS Inventory</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Note: Hosted on Render free tier — the backend may take ~1 minute to wake up. Please refresh in a few minutes if it doesn&apos;t load.
+          </p>
+        </div>
         <Button onClick={() => setCreateOpen(true)}>New Item</Button>
       </div>
 
