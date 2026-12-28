@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -22,7 +22,19 @@ interface Item {
   version: number;
 }
 
+interface PageResponse<T> {
+  items: T[];
+  page: number;
+  size: number;
+  totalElements: number;
+  totalPages: number;
+}
+
+type SortField = "sku" | "name" | "warehouse" | "qty" | "version";
+type SortDir = "asc" | "desc";
+
 const API = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8080";
+const PAGE_SIZE = 10;
 
 async function extractErrorMessage(res: Response, fallback: string): Promise<string> {
   const raw = await res.text();
@@ -42,7 +54,17 @@ export default function WmsPage() {
   const [items, setItems] = useState<Item[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  // Filters, pagination & sorting (backend-driven)
   const [filter, setFilter] = useState("");
+  const [keyword, setKeyword] = useState("");
+  const [page, setPage] = useState(0);
+  const [totalElements, setTotalElements] = useState(0);
+  const [totalPages, setTotalPages] = useState(0);
+  const [sortField, setSortField] = useState<SortField | null>(null);
+  const [sortDir, setSortDir] = useState<SortDir>("desc");
 
   // Create modal
   const [createOpen, setCreateOpen] = useState(false);
@@ -57,35 +79,136 @@ export default function WmsPage() {
   // Delete confirmation modal
   const [deleteTarget, setDeleteTarget] = useState<Item | null>(null);
 
-  const load = useCallback(async (wh = "") => {
-    setLoading(true);
-    setError(null);
-    try {
-      const q = wh.trim() ? `?warehouse=${encodeURIComponent(wh.trim())}` : "";
-      const res = await fetch(`${API}/api/items${q}`, { cache: "no-store" });
-      if (!res.ok) {
-        throw new Error(await extractErrorMessage(res, `Failed to load items (${res.status})`));
-      }
-      setItems(await res.json());
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Network error");
-    } finally {
-      setLoading(false);
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
     }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3000);
   }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
+  const reportError = useCallback((message: string) => {
+    setToast(null);
+    setError(message);
+  }, []);
+
+  // 1. GET /api/items
+  const load = useCallback(
+    async (opts?: {
+      wh?: string;
+      q?: string;
+      pageNum?: number;
+      field?: SortField | null;
+      dir?: SortDir;
+    }) => {
+      const wh = (opts?.wh ?? filter).trim();
+      const q = (opts?.q ?? keyword).trim();
+      const pageNum = opts?.pageNum ?? page;
+      const field = opts?.field !== undefined ? opts.field : sortField;
+      const dir = opts?.dir ?? sortDir;
+
+      setLoading(true);
+      setError(null);
+      try {
+        const params = new URLSearchParams({
+          page: String(pageNum),
+          size: String(PAGE_SIZE),
+          sort: field ? `${field},${dir}` : "updatedAt,desc",
+        });
+        if (wh) params.set("warehouse", wh);
+        if (q) params.set("q", q);
+
+        const res = await fetch(`${API}/api/items?${params.toString()}`, { cache: "no-store" });
+        if (!res.ok) {
+          throw new Error(await extractErrorMessage(res, `Failed to load items (${res.status})`));
+        }
+
+        const data = (await res.json()) as PageResponse<Item>;
+        setItems(Array.isArray(data.items) ? data.items : []);
+        setPage(data.page ?? pageNum);
+        setTotalElements(data.totalElements ?? 0);
+        setTotalPages(data.totalPages ?? 0);
+      } catch (e) {
+        reportError(e instanceof Error ? e.message : "Network error");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [filter, keyword, page, sortField, sortDir, reportError]
+  );
+
+  useEffect(() => {
+    void load({ wh: "", q: "", pageNum: 0, field: null, dir: "desc" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleSort = (field: SortField) => {
+    let nextField: SortField | null = field;
+    let nextDir: SortDir = "desc";
+
+    if (sortField === field) {
+      if (sortDir === "desc") {
+        nextDir = "asc";
+      } else {
+        nextField = null;
+        nextDir = "desc";
+      }
+    }
+
+    setSortField(nextField);
+    setSortDir(nextDir);
+    setPage(0);
+    void load({ pageNum: 0, field: nextField, dir: nextDir });
+  };
+
+  const handleClearSort = () => {
+    if (sortField === null) return;
+    setSortField(null);
+    setSortDir("desc");
+    setPage(0);
+    void load({ pageNum: 0, field: null, dir: "desc" });
+  };
+
+  const renderSortIndicator = (field: SortField) => {
+    if (sortField !== field) return <span className="ml-1 text-muted-foreground/50">↕</span>;
+    return <span className="ml-1">{sortDir === "asc" ? "↑" : "↓"}</span>;
+  };
+
+  const handleSearch = () => {
+    setPage(0);
+    void load({ wh: filter, q: keyword, pageNum: 0 });
+  };
+
+  const handleReset = () => {
+    setFilter("");
+    setKeyword("");
+    setPage(0);
+    setSortField(null);
+    setSortDir("desc");
+    void load({ wh: "", q: "", pageNum: 0, field: null, dir: "desc" });
+  };
+
+  // 2. POST /api/items
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     const qtyNum = Number(form.qty);
     if (!Number.isFinite(qtyNum) || qtyNum < 0) {
-      setError("Initial quantity must be a number greater than or equal to 0");
+      reportError("Initial quantity must be a number greater than or equal to 0");
       return;
     }
 
+    const skuTrimmed = form.sku.trim();
     setBusy(true);
     setError(null);
     try {
@@ -93,7 +216,7 @@ export default function WmsPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          sku: form.sku.trim(),
+          sku: skuTrimmed,
           name: form.name.trim(),
           qty: Math.trunc(qtyNum),
           warehouse: form.warehouse.trim(),
@@ -104,21 +227,23 @@ export default function WmsPage() {
       }
       setForm({ sku: "", name: "", qty: "0", warehouse: "WH-A" });
       setCreateOpen(false);
-      await load(filter);
+      await load({ pageNum: 0 });
+      showToast(`Created item ${skuTrimmed}`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to create item");
+      reportError(e instanceof Error ? e.message : "Failed to create item");
     } finally {
       setBusy(false);
     }
   };
 
+  // 3. PATCH /api/items/{id}/qty
   const handleAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!target) return;
     const rawNum = Number(amount);
     const num = Math.trunc(rawNum);
     if (!Number.isFinite(rawNum) || !num || num <= 0) {
-      setError("Quantity must be a positive integer");
+      reportError("Quantity must be a positive integer");
       return;
     }
     setBusy(true);
@@ -128,23 +253,33 @@ export default function WmsPage() {
       const res = await fetch(`${API}/api/items/${target.id}/qty`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ delta }),
+        body: JSON.stringify({ delta, version: target.version }),
       });
       if (!res.ok) {
         throw new Error(await extractErrorMessage(res, `Failed to adjust stock (${res.status})`));
       }
+      const actionLabel = type === "in" ? `Inbound +${num}` : `Outbound -${num}`;
+      const skuLabel = target.sku;
+      const is200 = res.status === 200;
       setTarget(null);
       setAmount("1");
+      await load({ pageNum: page });
+      showToast(
+        is200
+          ? `${actionLabel} on ${skuLabel} succeeded`
+          : `${actionLabel} on ${skuLabel} completed (${res.status})`
+      );
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to adjust stock");
+      reportError(e instanceof Error ? e.message : "Failed to adjust stock");
     } finally {
       setBusy(false);
-      await load(filter);
     }
   };
 
+  // 4. DELETE /api/items/{id}
   const handleDelete = async () => {
     if (!deleteTarget) return;
+    const skuLabel = deleteTarget.sku;
     setBusy(true);
     setError(null);
     try {
@@ -152,10 +287,12 @@ export default function WmsPage() {
       if (!res.ok) {
         throw new Error(await extractErrorMessage(res, `Failed to delete item (${res.status})`));
       }
+      const nextPage = items.length === 1 && page > 0 ? page - 1 : page;
       setDeleteTarget(null);
-      await load(filter);
+      await load({ pageNum: nextPage });
+      showToast(`Deleted item ${skuLabel}`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to delete item");
+      reportError(e instanceof Error ? e.message : "Failed to delete item");
     } finally {
       setBusy(false);
     }
@@ -168,8 +305,20 @@ export default function WmsPage() {
     : 0;
   const previewQty = currentQty + (type === "in" ? validAmount : -validAmount);
 
+  const rangeStart = totalElements === 0 ? 0 : page * PAGE_SIZE + 1;
+  const rangeEnd = Math.min((page + 1) * PAGE_SIZE, totalElements);
+
   return (
     <main className="mx-auto min-h-screen w-full max-w-7xl space-y-5 p-6">
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-5 right-5 z-50 rounded-md border border-emerald-600/40 bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white shadow-lg"
+        >
+          {toast}
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">WMS Inventory</h1>
@@ -180,7 +329,7 @@ export default function WmsPage() {
         <Button onClick={() => setCreateOpen(true)}>New Item</Button>
       </div>
 
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Input
           className="max-w-xs"
           placeholder="Filter by warehouse (e.g. WH-A)"
@@ -189,12 +338,29 @@ export default function WmsPage() {
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
-              void load(filter);
+              handleSearch();
             }
           }}
         />
-        <Button variant="secondary" onClick={() => void load(filter)}>Search</Button>
-        <Button variant="outline" onClick={() => { setFilter(""); void load(""); }}>Reset</Button>
+        <Input
+          className="max-w-xs"
+          placeholder="Search SKU or name"
+          value={keyword}
+          onChange={(e) => setKeyword(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              handleSearch();
+            }
+          }}
+        />
+        <Button variant="secondary" onClick={handleSearch}>Search</Button>
+        <Button variant="outline" onClick={handleReset}>Reset</Button>
+        {sortField !== null && (
+          <Button variant="ghost" onClick={handleClearSort}>
+            Clear sort
+          </Button>
+        )}
       </div>
 
       {error && (
@@ -208,11 +374,51 @@ export default function WmsPage() {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>SKU</TableHead>
-                <TableHead>Name</TableHead>
-                <TableHead>Warehouse</TableHead>
-                <TableHead className="text-right">Qty</TableHead>
-                <TableHead className="text-center">Version</TableHead>
+                <TableHead>
+                  <button
+                    type="button"
+                    className="inline-flex items-center font-medium hover:text-foreground"
+                    onClick={() => handleSort("sku")}
+                  >
+                    SKU{renderSortIndicator("sku")}
+                  </button>
+                </TableHead>
+                <TableHead>
+                  <button
+                    type="button"
+                    className="inline-flex items-center font-medium hover:text-foreground"
+                    onClick={() => handleSort("name")}
+                  >
+                    Name{renderSortIndicator("name")}
+                  </button>
+                </TableHead>
+                <TableHead>
+                  <button
+                    type="button"
+                    className="inline-flex items-center font-medium hover:text-foreground"
+                    onClick={() => handleSort("warehouse")}
+                  >
+                    Warehouse{renderSortIndicator("warehouse")}
+                  </button>
+                </TableHead>
+                <TableHead className="text-right">
+                  <button
+                    type="button"
+                    className="ml-auto inline-flex items-center font-medium hover:text-foreground"
+                    onClick={() => handleSort("qty")}
+                  >
+                    Qty{renderSortIndicator("qty")}
+                  </button>
+                </TableHead>
+                <TableHead className="text-center">
+                  <button
+                    type="button"
+                    className="inline-flex items-center font-medium hover:text-foreground"
+                    onClick={() => handleSort("version")}
+                  >
+                    Version{renderSortIndicator("version")}
+                  </button>
+                </TableHead>
                 <TableHead className="text-right">Actions</TableHead>
               </TableRow>
             </TableHeader>
@@ -256,6 +462,42 @@ export default function WmsPage() {
           </Table>
         </CardContent>
       </Card>
+
+      {/* Pagination Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-muted-foreground">
+        <span>
+          Showing {rangeStart}-{rangeEnd} of {totalElements} items
+        </span>
+        <div className="flex items-center gap-3">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={loading || page <= 0}
+            onClick={() => {
+              const prev = page - 1;
+              setPage(prev);
+              void load({ pageNum: prev });
+            }}
+          >
+            Previous
+          </Button>
+          <span className="font-mono text-foreground">
+            {totalPages > 0 ? `${page + 1} / ${totalPages}` : "0 / 0"}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={loading || totalPages === 0 || page + 1 >= totalPages}
+            onClick={() => {
+              const next = page + 1;
+              setPage(next);
+              void load({ pageNum: next });
+            }}
+          >
+            Next
+          </Button>
+        </div>
+      </div>
 
       {/* Create Item Dialog */}
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
